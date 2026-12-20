@@ -26,6 +26,11 @@ pub(crate) fn os_string_from_bytes(bytes: &[u8]) -> OsString {
 		std::ffi::OsStr::from_bytes(bytes).to_owned()
 	}
 
+	#[cfg(not(any(unix, windows)))]
+	{
+		OsString::from(String::from_utf8_lossy(bytes).into_owned())
+	}
+
 	#[cfg(windows)]
 	{
 		use std::os::windows::ffi::OsStringExt;
