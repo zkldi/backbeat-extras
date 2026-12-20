@@ -10,18 +10,22 @@ impl RawBmsHeaders {
 		self.entries.push((key, value));
 	}
 
-	/// Get the first value for `tag`, treating tag names as case-insensitive.
-	///
+	// Uppercase the directive, not its object ID.
+	pub(super) fn header_key(key: &str) -> String {
+		let mut name = key.to_ascii_uppercase();
+		let split = name.len().saturating_sub(2);
+		if let Some("WAV" | "BMP" | "BPM" | "STOP" | "SCROLL" | "EXRANK") = name.get(..split) {
+			name.replace_range(split.., &key[split..]);
+		}
+		name
+	}
+
+	/// Get the first value for a tag. Directive names ignore case; raw object IDs are literal.
 	/// An empty first value is treated as absent.
 	pub fn get_first_tag(&self, tag: &str) -> Option<&str> {
-		let tag = tag.to_ascii_uppercase();
-		let (_, value) = self.entries.iter().find(|(key, _)| *key == tag)?;
-
-		if value.is_empty() {
-			return None;
-		}
-
-		Some(value.as_str())
+		let tag = Self::header_key(tag);
+		let (_, value) = self.iter().find(|(key, _)| *key == tag)?;
+		(!value.is_empty()).then_some(value)
 	}
 
 	/// Iterate over the header names and values.

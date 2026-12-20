@@ -1,54 +1,60 @@
+use super::LoadError;
+
 /// Controls how a BMS parser resolves `#RANDOM` directives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BmsRandomStrategy {
-	/// Always select branch `1`.
+pub enum BmsRandomStrategy<'a> {
+	/// Always select branch 1.
 	AlwaysFirstBranch,
+	/// Provide a function that decides between 1..n, so usually |n| rng::choose(1..=n)
+	Decide(&'a mut dyn FnMut(u32) -> u32),
 }
 
-impl BmsRandomStrategy {
+impl BmsRandomStrategy<'_> {
+	fn decide(&mut self, bound: i32) -> Result<i32, LoadError> {
+		// OpenLR2 does this, so we do too.
+		if bound <= 0 {
+			return Ok(1);
+		}
+		let bound = bound as u32;
+		let branch = match self {
+			Self::AlwaysFirstBranch => 1,
+			Self::Decide(choose) => choose(bound),
+		};
+		if !(1..=bound).contains(&branch) {
+			return Err(LoadError::InvalidBranch { branch, bound });
+		}
+		Ok(branch as i32)
+	}
+
 	/// Preprocess decoded BMS text according to this random strategy.
 	///
 	/// impl cribbed from openlr2
-	pub fn preprocess(&self, text: &str) -> String {
+	pub fn preprocess(&mut self, text: &str) -> Result<String, LoadError> {
 		let mut output = String::with_capacity(text.len());
 		let mut selected = -1;
 		let mut if_on = true;
 
 		for line in text.split_inclusive(['\n', '\r']) {
-			let Some(directive) = RandomDirective::from_line(line) else {
-				if if_on {
-					output.push_str(line);
-				}
-				continue;
-			};
-
-			match directive {
-				RandomDirective::Random(upper_bound) => {
-					selected = self.select(upper_bound);
+			match RandomDirective::from_line(line) {
+				Some(RandomDirective::Random(bound)) => {
+					selected = self.decide(bound)?;
 					if_on = false;
 				}
-				RandomDirective::If(branch) => {
-					if_on = branch == selected;
-				}
-				RandomDirective::EndIf => {
-					if_on = true;
-				}
+				Some(RandomDirective::If(branch)) => if_on = branch == selected,
+				Some(RandomDirective::Else) => if_on = !if_on,
+				Some(RandomDirective::EndIf) => if_on = true,
+				None if if_on => output.push_str(line),
+				None => (),
 			}
 		}
 
-		output
-	}
-
-	fn select(&self, _upper_bound: i32) -> i32 {
-		match self {
-			Self::AlwaysFirstBranch => 1,
-		}
+		Ok(output)
 	}
 }
 
 enum RandomDirective {
 	Random(i32),
 	If(i32),
+	Else,
 	EndIf,
 }
 
@@ -60,6 +66,8 @@ impl RandomDirective {
 			Some(Self::Random(parse_integer(argument(line, 7))))
 		} else if starts_with_ignore_ascii_case(line, "#ENDIF") {
 			Some(Self::EndIf)
+		} else if line.eq_ignore_ascii_case("#ELSE") {
+			Some(Self::Else)
 		} else if starts_with_ignore_ascii_case(line, "#IF") {
 			Some(Self::If(parse_integer(argument(line, 3))))
 		} else {
@@ -118,7 +126,9 @@ mod tests {
 			#ENDIF\n\
 			#ENDRANDOM\n";
 
-		let output = BmsRandomStrategy::AlwaysFirstBranch.preprocess(text);
+		let output = BmsRandomStrategy::AlwaysFirstBranch
+			.preprocess(text)
+			.unwrap();
 
 		assert!(contains_line(&output, "#00111:0100"));
 		assert!(!contains_line(&output, "#00112:0100"));
@@ -140,7 +150,9 @@ mod tests {
 			#ENDIF\n\
 			#ENDRANDOM\n";
 
-		let output = BmsRandomStrategy::AlwaysFirstBranch.preprocess(text);
+		let output = BmsRandomStrategy::AlwaysFirstBranch
+			.preprocess(text)
+			.unwrap();
 
 		assert!(contains_line(&output, "#TITLE Leak"));
 		assert!(contains_line(&output, "#TITLE Keep"));
@@ -155,7 +167,9 @@ mod tests {
 			#ENDIF\n\
 			#ENDRANDOM\n";
 
-		let output = BmsRandomStrategy::AlwaysFirstBranch.preprocess(text);
+		let output = BmsRandomStrategy::AlwaysFirstBranch
+			.preprocess(text)
+			.unwrap();
 
 		assert!(!contains_line(&output, "#TITLE Discard"));
 		assert!(contains_line(&output, "#TITLE Keep"));
@@ -172,7 +186,10 @@ mod tests {
 				 #ENDRANDOM\n"
 			);
 
-			let output = BmsRandomStrategy::AlwaysFirstBranch.preprocess(&text);
+			let output =
+				BmsRandomStrategy::Decide(&mut |_| panic!("empty range passed to chooser"))
+					.preprocess(&text)
+					.unwrap();
 
 			assert!(contains_line(&output, "#TITLE Keep"));
 		}

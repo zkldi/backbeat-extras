@@ -3,43 +3,32 @@
 //! Different gamemodes choose to map different channels to different playable lanes
 //! in game.
 
-use super::{Channel, Mode, channels};
+use super::{Channel, ChannelGroup, Mode, channels};
+
+impl Channel {
+	/// Map the 1x/2x, 3x/4x, 5x/6x and Dx/Ex families onto the same playable lane.
+	pub(super) fn lane_channel(self) -> Option<(Self, LaneKind)> {
+		let (offset, kind) = match self.group() {
+			ChannelGroup::P1Note | ChannelGroup::P2Note => (0, LaneKind::Note),
+			ChannelGroup::P1Invisible | ChannelGroup::P2Invisible => (2, LaneKind::KeysoundOnly),
+			ChannelGroup::P1LongNote | ChannelGroup::P2LongNote => (4, LaneKind::LongNote),
+			ChannelGroup::P1Mine | ChannelGroup::P2Mine => (12, LaneKind::Mine),
+			ChannelGroup::Other => return None,
+		};
+		Some((Self(self.0 - offset * 36), kind))
+	}
+}
 
 macro_rules! mappings {
 	($ty:ty, $fn_name:ident, { $($key:ident -> $value:ident),* $(,)? }) => {
 		impl $ty {
 			/// Create a new lane for this gamemode.
 			pub fn $fn_name(channel: Channel) -> Option<(Self, LaneKind)> {
-				$(
-					if channel == channels::$key {
-						return Some((Self::$value, LaneKind::Note))
-					}
-
-					{
-						let mut hold_channel = channels::$key;
-						hold_channel.0 += 4;
-
-						if channel == hold_channel {
-							return Some((Self::$value, LaneKind::LongNote))
-						}
-
-						let mut invis_channel = channels::$key;
-						invis_channel.0 += 2;
-
-						if channel == invis_channel {
-							return Some((Self::$value, LaneKind::KeysoundOnly))
-						}
-
-						let mut mine_channel = channels::$key;
-						mine_channel.0 += 12;
-
-						if channel == mine_channel {
-							return Some((Self::$value, LaneKind::Mine))
-						}
-					}
-				)*
-
-				None
+				let (note, kind) = channel.lane_channel()?;
+				match note {
+					$(channels::$key => Some((Self::$value, kind)),)*
+					_ => None,
+				}
 			}
 		}
 	};
