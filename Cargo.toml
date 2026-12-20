@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["rust/*", "rust/backbeat_packager_app/src-tauri", "rust/backbeat_vf_app/src-tauri"]
+members = [
+	"rust/*",
+	"rust/backbeat_packager_app/src-tauri",
+	"rust/backbeat_vf_app/src-tauri",
+]
 exclude = ["rust/backbeat_packager_app", "rust/backbeat_vf_app"]
 package.edition = "2024"
 
@@ -62,7 +66,7 @@ backbeat_vf_winfsp = { path = "rust/backbeat_vf_winfsp" }
 backbeat_server = { version = "1.0.1", path = "rust/backbeat_server" }
 
 # Other small packages.
-rg_formats = { version = "0.2.0", path = "rust/rg_formats" }
+rg_formats = { version = "0.3.0", path = "rust/rg_formats" }
 media_file_info = "1.0.0"
 
 # async
@@ -143,7 +147,12 @@ lexical = "7.0.0"
 sha2 = "0.10.6"
 md-5 = "0.10.6"
 dashmap = "6.1.0"
-image = { version = "0.25.9", default-features = false, features = ["bmp", "gif", "jpeg", "png"] }
+image = { version = "0.25.9", default-features = false, features = [
+	"bmp",
+	"gif",
+	"jpeg",
+	"png",
+] }
 uuid = { version = "1.26.0", features = ["v4"] }
 
 # testing
