@@ -30,7 +30,7 @@ impl ConvertAndImportCommand {
 		if self.recursive {
 			self.convert_recursive(&store).await
 		} else {
-			self.convert_one(&store)
+			tokio::task::spawn_blocking(move || self.convert_one(&store)).await?
 		}
 	}
 

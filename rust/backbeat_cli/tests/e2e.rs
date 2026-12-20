@@ -419,6 +419,65 @@ fn export_bundle_writes_a_named_folder_inside_the_output_directory() {
 }
 
 #[test]
+fn export_many_inline_assets() {
+	let store = TestStore::new();
+	let root = store.config_dir.path();
+	let source = root.join("source");
+	std::fs::create_dir(&source).unwrap();
+	let chart = source.join("song.bms");
+	std::fs::write(
+		&chart,
+		b"#ARTIST Test\n#TITLE Many\n#WAV01 0.wav\n#00111:01\n",
+	)
+	.unwrap();
+	for i in 0..300 {
+		std::fs::write(source.join(format!("{i}.wav")), format!("sample {i}")).unwrap();
+	}
+	let bb = backbeat_packager::package(&chart).unwrap().remove(0);
+	assert_eq!(bb.assets.len(), 300);
+	let limit = std::time::Duration::from_secs(15);
+	store
+		.cmd()
+		.timeout(limit)
+		.arg("convert-and-import")
+		.arg(&chart)
+		.assert()
+		.success();
+	let folder = root.join("folder");
+	store
+		.cmd()
+		.timeout(limit)
+		.args(["export", &bb.bundle_id().to_string(), "-o"])
+		.arg(&folder)
+		.assert()
+		.success();
+	for path in bb.assets.keys() {
+		assert_eq!(
+			std::fs::read(folder.join(bb.desc.as_str()).join(path)).unwrap(),
+			std::fs::read(source.join(path)).unwrap()
+		);
+	}
+	let zip = root.join("zip");
+	store
+		.cmd()
+		.timeout(limit)
+		.args([
+			"export",
+			&format!("sha256/{}", bb.chart_sha256()),
+			"-z",
+			"-o",
+		])
+		.arg(&zip)
+		.assert()
+		.success();
+	let mut archive = BbZipReader::new(
+		std::fs::File::open(zip.join(bb.desc.as_str()).with_extension("bbzip")).unwrap(),
+	)
+	.unwrap();
+	assert_eq!(archive.len(), bb.assets.len() + 1);
+}
+
+#[test]
 fn export_chart_writes_a_named_bbzip_inside_the_output_directory() {
 	let (store, bb, _) = imported_export_fixture();
 

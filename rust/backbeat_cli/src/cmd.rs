@@ -87,9 +87,9 @@ impl Command {
 		match self {
 			Self::Init(cmd) => cmd.run(),
 			Self::Info(cmd) => cmd.run(),
-			Self::Import(cmd) => cmd.run(),
+			Self::Import(cmd) => tokio::task::spawn_blocking(move || cmd.run()).await?,
 			Self::ConvertAndImport(cmd) => cmd.run().await,
-			Self::Export(cmd) => cmd.run(),
+			Self::Export(cmd) => tokio::task::spawn_blocking(move || cmd.run()).await?,
 			Self::Download(cmd) => cmd.run().await,
 			Self::Config(cmd) => cmd.run(),
 			Self::Collection(cmd) => cmd.run().await,

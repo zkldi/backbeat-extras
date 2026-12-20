@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::path::Path;
-use std::{fs, io, str};
+use std::{fs, io};
 
 use encoding_rs::SHIFT_JIS;
 use tracing::Level;
@@ -25,6 +25,14 @@ pub enum LoadError {
 	/// The BMS file could not be read.
 	#[error("could not read BMS file: {0}")]
 	Io(#[from] io::Error),
+	/// The caller selected a branch outside the range declared by #RANDOM.
+	#[error("selected BMS branch {branch} outside 1..={bound}")]
+	InvalidBranch {
+		/// What the chooser gave us
+		branch: u32,
+		/// But how large it should've been :P
+		bound: u32,
+	},
 }
 
 /// Events are positioned in BMS using fractions. You can think of this like a mixed number.
@@ -72,6 +80,13 @@ impl Ord for EventPosition {
 }
 
 /// An event is merely something that *happens* in a BMS chart.
+///
+/// # 001 11 : 0A 00 0B 00
+///   └─┘ └┘   └─────────┘
+///    │   │        └── ObjectValues
+///    │   └─────────── Channel
+///    └─────────────── Measure number
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Event {
@@ -82,7 +97,7 @@ pub struct Event {
 	pub channel: Channel,
 	/// What the actual "value" at this channel is. This declares what should happen here
 	/// on this column.
-	pub value: Channel,
+	pub value: ObjectValue,
 }
 
 /// The gamemode this BMS file is for.
@@ -128,8 +143,11 @@ impl Mode {
 		for ev in events {
 			use channels::*;
 
-			// any events on 2X or 4X channels imply DP
-			if ev.channel.0 == b'2' || ev.channel.0 == b'4' || ev.channel.0 == b'6' {
+			// any events on these channels imply DP
+			if matches!(
+				ev.channel.group(),
+				ChannelGroup::P2Note | ChannelGroup::P2Invisible | ChannelGroup::P2LongNote
+			) {
 				tracing::debug!("sp extend because of notes on dp {}", ev.channel);
 				has_dp = true;
 			}
@@ -234,15 +252,15 @@ pub struct Metadata {
 	/// How tight the judgement windows should be. Defaults to [`JudgeRank::Normal`].
 	pub rank: JudgeRank,
 	/// How much gauge you can gain in the chart (in total). A total below 60.0 is
-	/// unclearable on normal or easy gauge.
+	/// unclearable on groove or easy gauge.
 	pub total: f64,
 
 	/// A lookup table for image changes.
-	pub bmp: HashMap<Channel, String>,
+	pub bmp: HashMap<ObjectValue, String>,
 	/// A lookup table for keysounds.
-	pub wav: HashMap<Channel, String>,
+	pub wav: HashMap<ObjectValue, String>,
 	/// A lookup table for all bpm changes.
-	pub bpm: HashMap<Channel, f64>,
+	pub bpm: HashMap<ObjectValue, f64>,
 }
 
 impl Default for Metadata {
@@ -286,13 +304,16 @@ pub struct Chart {
 	#[cfg_attr(feature = "serde", serde(skip))]
 	pub raw_metadata: RawBmsHeaders,
 
+	/// Explicit measure lengths from channel 02.
+	pub measure_lengths: BTreeMap<u32, f64>,
+
 	/// All of the events that occur in this chart.
 	pub events: Vec<Event>,
 }
 
 impl Chart {
 	/// Return the lookup IDs of WAV definitions that are used by chart events.
-	pub fn used_wav_lookup_ids(&self) -> impl Iterator<Item = Channel> + '_ {
+	pub fn used_wav_lookup_ids(&self) -> impl Iterator<Item = ObjectValue> + '_ {
 		self.events
 			.iter()
 			.filter(|event| channels::uses_wav(event.channel))
@@ -300,7 +321,7 @@ impl Chart {
 	}
 
 	/// Return the lookup IDs of BMP definitions that are used by chart events.
-	pub fn used_bmp_lookup_ids(&self) -> impl Iterator<Item = Channel> + '_ {
+	pub fn used_bmp_lookup_ids(&self) -> impl Iterator<Item = ObjectValue> + '_ {
 		self.events
 			.iter()
 			.filter(|event| channels::uses_bmp(event.channel))
@@ -335,22 +356,70 @@ impl Chart {
 		for ev in &self.events {
 			if ev.channel == channels::BPM {
 				let Some(&bpm) = self.metadata.bpm.get(&ev.value) else {
-					tracing::warn!("reference to nonexistent BPM{}", ev.value);
+					tracing::warn!("reference to nonexistent BPM{}", ev.value.0);
 					continue;
 				};
 
 				out.insert(ev.pos, bpm);
 			} else if ev.channel == channels::INCHANNEL_BPM {
-				let Some(bpm) = parse_b16(&[ev.value.0, ev.value.1]) else {
-					tracing::warn!("invalid bpm {}", ev.value);
-					continue;
-				};
-
-				out.insert(ev.pos, bpm as f64);
+				out.insert(ev.pos, f64::from(ev.value.0));
 			}
 		}
 
 		out
+	}
+}
+
+/// What base to parse numbers in, cuz bms uses a lot of bizarre bases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Base {
+	/// bpm values on channel 03 are in hex
+	B16 = 16,
+	/// most of a bms file is this unless the file contains #BASE 62
+	B36 = 36,
+	/// if a bms file contains this, objectvalues are parsed (From then on, tee hee) as b62.
+	B62 = 62,
+}
+
+/// An ObjectValue is a reference value - usually base36, but charts can override it to base62.
+///
+/// Basically, it's a pointer to one of the many wav/bmp/whatever mappings in bms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+	feature = "serde",
+	derive(serde::Serialize, serde::Deserialize),
+	serde(transparent)
+)]
+pub struct ObjectValue(pub u16);
+
+impl ObjectValue {
+	/// "Do nothing".
+	const ZERO: Self = Self(0);
+
+	/// Decode a two-character object in the given base.
+	fn parse(bytes: &[u8], base: Base) -> Option<Self> {
+		parse_pair(bytes.try_into().ok()?, base).map(Self)
+	}
+}
+
+const fn parse_pair([hi, lo]: [u8; 2], base: Base) -> Option<u16> {
+	const fn digit(byte: u8, base: Base) -> u16 {
+		match (byte, base) {
+			(b'0'..=b'9', _) => (byte - b'0') as u16,
+			(b'A'..=b'Z', _) => (byte - b'A') as u16 + 10,
+			(b'a'..=b'z', Base::B62) => (byte - b'a') as u16 + 36,
+			(b'a'..=b'z', _) => (byte - b'a') as u16 + 10,
+			_ => base as u16,
+		}
+	}
+
+	let hi = digit(hi, base);
+	let lo = digit(lo, base);
+	let radix = base as u16;
+	if hi < radix && lo < radix {
+		Some(hi * radix + lo)
+	} else {
+		None
 	}
 }
 
@@ -359,7 +428,19 @@ impl Chart {
 ///
 /// This wrapper struct provides nicer interfaces to working with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Channel(u8, u8);
+pub struct Channel(u16);
+
+enum ChannelGroup {
+	P1Note,
+	P2Note,
+	P1Invisible,
+	P2Invisible,
+	P1LongNote,
+	P2LongNote,
+	P1Mine,
+	P2Mine,
+	Other,
+}
 
 #[cfg(feature = "serde")]
 impl serde::Serialize for Channel {
@@ -367,7 +448,7 @@ impl serde::Serialize for Channel {
 	where
 		S: serde::Serializer,
 	{
-		serializer.serialize_str(str::from_utf8(&[self.0, self.1]).unwrap())
+		serializer.collect_str(self)
 	}
 }
 
@@ -403,7 +484,10 @@ impl<'de> serde::Deserialize<'de> for Channel {
 
 impl Display for Channel {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str(str::from_utf8(&[self.0, self.1]).unwrap())
+		const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+		let hi = DIGITS[(self.0 / 36) as usize] as char;
+		let lo = DIGITS[(self.0 % 36) as usize] as char;
+		write!(f, "{hi}{lo}")
 	}
 }
 
@@ -411,32 +495,44 @@ impl Channel {
 	/// Get the string value of this channel.
 	// todo: make this not allocate
 	pub fn as_str(&self) -> String {
-		String::from_utf8(vec![self.0, self.1]).expect("only valid utf8 can get in here")
+		self.to_string()
+	}
+
+	/// Parse a case-insensitive, two-digit base-36 channel code.
+	pub const fn from_str(code: &str) -> Option<Self> {
+		Self::from_bytes(code.as_bytes())
 	}
 
 	/// Parse a channel from some bytes. THe bytes should be two characters long and
 	/// correspond to "[0-9A-Za-z][0-9][A-Z][a-z]".
-	fn from_bytes(bytes: &[u8]) -> Option<Self> {
-		match str::from_utf8(bytes) {
-			Ok(v) => Self::from_str(v),
-			Err(_) => {
-				tracing::warn!("invalid channel");
-				None
-			}
+	const fn from_bytes(bytes: &[u8]) -> Option<Self> {
+		let [hi, lo] = *bytes else { return None };
+		match parse_pair([hi, lo], Base::B36) {
+			Some(value) => Some(Self(value)),
+			None => None,
 		}
 	}
 
-	/// Parse a channel from a string. The string should be two characters long and
-	/// match `[0-9A-Za-z]`.
-	pub const fn from_str(str: &str) -> Option<Self> {
-		let bytes = str.as_bytes();
-
-		if bytes.len() != 2 {
-			// invalid channel
-			return None;
+	const fn group(self) -> ChannelGroup {
+		match self.0 / 36 {
+			1 => ChannelGroup::P1Note,
+			2 => ChannelGroup::P2Note,
+			3 => ChannelGroup::P1Invisible,
+			4 => ChannelGroup::P2Invisible,
+			5 => ChannelGroup::P1LongNote,
+			6 => ChannelGroup::P2LongNote,
+			13 => ChannelGroup::P1Mine, // in base 36 => D
+			14 => ChannelGroup::P2Mine, // in base 36 => E
+			_ => ChannelGroup::Other,
 		}
+	}
 
-		Some(Self(bytes[0], bytes[1]))
+	fn object_base(self, base: Base) -> Base {
+		match self {
+			channels::INCHANNEL_BPM => Base::B16,
+			_ if matches!(self.group(), ChannelGroup::P1Mine | ChannelGroup::P2Mine) => Base::B36,
+			_ => base,
+		}
 	}
 
 	/// Figure out the significance of this channel for this mode.
@@ -458,7 +554,12 @@ impl Channel {
 /// MMM -> measure number
 /// CC -> channel number
 /// [EV] -> events and their positions.
-fn parse_measure(line: &str, events: &mut Vec<Event>) {
+fn parse_measure(
+	line: &str,
+	base: Base,
+	measure_lengths: &mut BTreeMap<u32, f64>,
+	events: &mut Vec<Event>,
+) {
 	let Some((position, values)) = line.split_once(':') else {
 		tracing::warn!("not a measure");
 		return;
@@ -480,32 +581,33 @@ fn parse_measure(line: &str, events: &mut Vec<Event>) {
 		return;
 	};
 
+	let values = values.trim_ascii();
+	if channel == channels::METER {
+		if let Ok(length) = values.parse::<f64>()
+			&& length.is_finite()
+			&& length >= 0.0
+		{
+			measure_lengths.insert(measure_num, length);
+		}
+		return;
+	}
+
 	let values = values.as_bytes();
 	let denominator = (values.len() / 2) as u32;
 
+	let base = channel.object_base(base);
 	for (numerator, chunk) in values.chunks_exact(2).enumerate() {
-		let &[b1, b2] = chunk else { unreachable!() };
-		let s = &[b1, b2];
-		let Ok(value_str) = str::from_utf8(s) else {
-			tracing::warn!(
-				"invalid (nonascii) event channel {}",
-				String::from_utf8_lossy(&[b1, b2])
-			);
+		let Some(value) = ObjectValue::parse(chunk, base) else {
+			tracing::warn!("invalid object value {}", String::from_utf8_lossy(chunk));
 			continue;
 		};
-
-		let Some(event_value) = Channel::from_str(value_str) else {
-			tracing::warn!("invalid event channel {value_str}");
-			continue;
-		};
-
-		if event_value == channels::ZERO {
+		if value == ObjectValue::ZERO {
 			continue;
 		}
 
 		events.push(Event {
 			channel,
-			value: event_value,
+			value,
 			pos: EventPosition {
 				denominator,
 				measure_num,
@@ -576,7 +678,7 @@ fn raw_headers_from_text(text: &str) -> RawBmsHeaders {
 			continue;
 		};
 
-		let key = key.to_ascii_uppercase();
+		let key = RawBmsHeaders::header_key(key);
 
 		if is_random_control_header(&key) {
 			continue;
@@ -591,7 +693,7 @@ fn raw_headers_from_text(text: &str) -> RawBmsHeaders {
 /// Parse a `.bms`, `.bme`, `.bml` or `.pms` file.
 pub fn from_file(
 	path: impl AsRef<Path>,
-	random_strategy: BmsRandomStrategy,
+	random_strategy: BmsRandomStrategy<'_>,
 ) -> io::Result<Result<Chart, LoadError>> {
 	let bytes = fs::read(&path)?;
 
@@ -605,13 +707,15 @@ pub fn from_file(
 pub fn from_bytes(
 	bytes: &[u8],
 	ext: &str,
-	random_strategy: BmsRandomStrategy,
+	mut random_strategy: BmsRandomStrategy<'_>,
 ) -> Result<Chart, LoadError> {
 	let text = ms932_decode(bytes);
-	let text = random_strategy.preprocess(&text);
+	let text = random_strategy.preprocess(&text)?;
 	let mut metadata = Metadata::default();
 	let raw_metadata = raw_headers_from_text(&text);
 	let mut events = vec![];
+	let mut measure_lengths = BTreeMap::new();
+	let mut base = Base::B36;
 
 	for (i, line) in text.split(['\n', '\r']).enumerate() {
 		let line = line.trim_start_matches([' ', '\t']);
@@ -626,31 +730,29 @@ pub fn from_bytes(
 
 		if is_measure(line) {
 			// this is note data
-			parse_measure(line, &mut events);
+			parse_measure(line, base, &mut measure_lengths, &mut events);
 		} else if let Some((key, value)) = parse_metadata(line) {
-			// all keys are implicitly uppercased...
-			let key = key.to_ascii_uppercase();
-
 			// Handle lookup table types (i.e. #BPM73 100.30)
-			if let Some(ch) = get_lookup_channel(&key, "BPM") {
+			if let Some(id) = get_lookup_id(key, "BPM", base) {
 				match lexical::parse(value) {
 					Ok(v) if v > 0.0 => {
-						metadata.bpm.insert(ch, v);
+						metadata.bpm.insert(id, v);
 					}
 					_ => {
 						tracing::warn!("invalid bpm");
 					}
 				}
 				continue;
-			} else if let Some(ch) = get_lookup_channel(&key, "WAV") {
-				metadata.wav.insert(ch, normalise_asset_path(value));
+			} else if let Some(id) = get_lookup_id(key, "WAV", base) {
+				metadata.wav.insert(id, normalise_asset_path(value));
 				continue;
-			} else if let Some(ch) = get_lookup_channel(&key, "BMP") {
-				metadata.bmp.insert(ch, normalise_asset_path(value));
+			} else if let Some(id) = get_lookup_id(key, "BMP", base) {
+				metadata.bmp.insert(id, normalise_asset_path(value));
 				continue;
 			}
 
-			match key.as_str() {
+			match key.to_ascii_uppercase().as_str() {
+				"BASE" if value.trim_ascii() == "62" => base = Base::B62,
 				"ARTIST" => metadata.artist = Some(value.to_owned()),
 				"TITLE" => metadata.title = Some(value.to_owned()),
 				"GENRE" => metadata.genre = Some(value.to_owned()),
@@ -711,6 +813,7 @@ pub fn from_bytes(
 	Ok(Chart {
 		metadata,
 		raw_metadata,
+		measure_lengths,
 		events,
 	})
 }
@@ -740,34 +843,9 @@ fn parse_b10(bytes: &[u8]) -> Option<u32> {
 	Some(output)
 }
 
-/// Parse a series of bytes as a base 16 (0-9A-F) integer.
-fn parse_b16(bytes: &[u8]) -> Option<u32> {
-	let mut output = 0;
-
-	let len = bytes.len() - 1;
-
-	for (index, &byte) in bytes.iter().enumerate() {
-		let position = (len - index) as u32;
-		let magnitude = 16u32.pow(position);
-
-		let value = match byte {
-			b'0'..=b'9' => byte - b'0',
-			b'A'..=b'F' => byte - b'A' + 10,
-			_ => {
-				return None;
-			}
-		};
-
-		let value = value as u32;
-
-		output += value * magnitude
-	}
-
-	Some(output)
-}
-
 fn ms932_decode(bytes: &[u8]) -> String {
-	let (text, _, was_errors) = SHIFT_JIS.decode(bytes);
+	// again, it's what openlr2 does
+	let (text, was_errors) = SHIFT_JIS.decode_without_bom_handling(bytes);
 
 	if was_errors {
 		tracing::warn!("there were errors when decoding")
@@ -782,9 +860,13 @@ fn normalise_asset_path(path: &str) -> String {
 
 /// Checks for keys in the form `BPM00`.
 ///
-/// Returns Channel("00"), etc.
-fn get_lookup_channel(key: &str, prefix: &str) -> Option<Channel> {
-	Channel::from_str(key.strip_prefix(prefix)?)
+/// Returns ObjectValue(1a), etc.
+fn get_lookup_id(key: &str, prefix: &str, base: Base) -> Option<ObjectValue> {
+	let (name, id) = key.split_at_checked(prefix.len())?;
+	if !name.eq_ignore_ascii_case(prefix) {
+		return None;
+	}
+	ObjectValue::parse(id.as_bytes(), base)
 }
 
 /// Constants to refer to channels in the BMS format.
@@ -978,6 +1060,126 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn chooser_selects_events_and_metadata_in_source_order() {
+		let bytes = b"#RANDOM 2\n#IF 1\n#TITLE No\n#ELSE\n#TITLE Yes\n#ENDIF\n#ENDRANDOM\n\
+		             #RANDOM 3\n#IF 3\n#00011:01\n#ENDIF\n#ENDRANDOM";
+		let mut bounds = Vec::new();
+		let mut choose = |n| {
+			bounds.push(n);
+			n
+		};
+		let chart = from_bytes(bytes, "bms", BmsRandomStrategy::Decide(&mut choose)).unwrap();
+		assert_eq!(bounds, [2, 3]);
+		assert_eq!(chart.get_tag_raw("TITLE"), Some("Yes"));
+		assert_eq!(chart.events.len(), 1);
+	}
+
+	#[test]
+	fn parser_validates_branch_choices() {
+		for choice in [0, 3] {
+			let result = from_bytes(
+				b"#RANDOM 2",
+				"bms",
+				BmsRandomStrategy::Decide(&mut |_| choice),
+			);
+			assert!(
+				matches!(result, Err(LoadError::InvalidBranch { branch, bound: 2 }) if branch == choice)
+			);
+		}
+	}
+
+	#[test]
+	fn meter_is_one_decimal_per_measure_not_an_event_stream() {
+		let bytes = b"#00002:0\n#00102:0.5\n#00202:1.25\n#00302:NaN\n#00211:0001";
+		let chart = from_bytes(bytes, "bms", BmsRandomStrategy::AlwaysFirstBranch).unwrap();
+		assert_eq!(
+			chart.measure_lengths,
+			BTreeMap::from([(0, 0.0), (1, 0.5), (2, 1.25)])
+		);
+		assert_eq!(chart.events.len(), 1);
+		assert_eq!(chart.events[0].pos.denominator, 2);
+	}
+
+	#[test]
+	fn base62_preserves_lookup_ids_but_not_directive_case() {
+		let bytes = b"#base 62\n#wav0a lower.wav\n#WAV0A upper.wav\n#bpm0a 240\n#BPM0A 90\n\
+		             #STOP0a 48\n#STOP0A 24\n#00011:0a0A\n#00008:0a0A";
+		let chart = from_bytes(bytes, "bms", BmsRandomStrategy::AlwaysFirstBranch).unwrap();
+		let lower = chart.events[0].value;
+		let upper = chart.events[1].value;
+		assert_eq!(lower, ObjectValue(36));
+		assert_eq!(upper, ObjectValue(10));
+		assert_eq!(chart.metadata.wav[&lower], "lower.wav");
+		assert_eq!(chart.metadata.wav[&upper], "upper.wav");
+		assert_eq!(chart.metadata.bpm[&lower], 240.0);
+		assert_eq!(chart.metadata.bpm[&upper], 90.0);
+		assert_eq!(chart.get_tag_raw("stop0a"), Some("48"));
+		assert_eq!(chart.get_tag_raw("stop0A"), Some("24"));
+
+		let chart = from_bytes(
+			b"#wav0A sound.wav\n#00011:0a\n#BASE 62\n#BASE 36\n#wav0a other.wav\n#00111:0a",
+			"bms",
+			BmsRandomStrategy::AlwaysFirstBranch,
+		)
+		.unwrap();
+		assert_eq!(chart.metadata.wav[&chart.events[0].value], "sound.wav");
+		assert_eq!(chart.metadata.wav[&chart.events[1].value], "other.wav");
+	}
+
+	#[test]
+	fn object_radix_depends_on_the_channel() {
+		let chart = from_bytes(
+			b"#BASE 62\n#00003:ff\n#00011:10\n#000d1:10\n#000E1:0a",
+			"bms",
+			BmsRandomStrategy::AlwaysFirstBranch,
+		)
+		.unwrap();
+		let events = &chart.events;
+		assert_eq!(events[0].value, ObjectValue(255));
+		assert_eq!(chart.get_tempo_changes()[&EventPosition::ZERO], 255.0);
+		assert_eq!(events[1].value, ObjectValue(62));
+		assert_eq!(events[2].value, ObjectValue(36));
+		assert_eq!(events[3].value, ObjectValue(10));
+		assert_eq!(chart.metadata.mode, Mode::Beat5);
+		for (event, key) in [
+			(&events[2], channels::BEAT_K1),
+			(&events[3], channels::BEAT_DP_K1),
+		] {
+			let lane = event.channel.as_lane(Mode::Beat10).unwrap();
+			assert_eq!(lane.kind, LaneKind::Mine);
+			assert_eq!(lane.pos, key.as_lane(Mode::Beat10).unwrap().pos);
+		}
+	}
+
+	#[test]
+	fn pms_extension_requires_a_normal_note_channel() {
+		let chart = from_bytes(
+			b"#00031:01\n#00052:01",
+			"pms",
+			BmsRandomStrategy::AlwaysFirstBranch,
+		)
+		.unwrap();
+		assert_eq!(chart.metadata.mode, Mode::Pop5SP);
+	}
+
+	#[test]
+	fn invalid_objects_leave_their_slots_empty() {
+		let chart = from_bytes(
+			b"#00011:??00zz\n#00003:GG78\n#000?1:01",
+			"bms",
+			BmsRandomStrategy::AlwaysFirstBranch,
+		)
+		.unwrap();
+		assert_eq!(chart.events.len(), 2);
+		let note = chart.events[0];
+		let bpm = chart.events[1];
+		assert_eq!((note.pos.numerator, note.pos.denominator), (2, 3));
+		assert_eq!(note.value, ObjectValue(1295));
+		assert_eq!((bpm.pos.numerator, bpm.pos.denominator), (1, 2));
+		assert_eq!(bpm.value, ObjectValue(120));
+	}
+
+	#[test]
 	fn channel_serde() {
 		assert_eq!(
 			serde_json::to_string(&Channel::from_str("A9").unwrap()).unwrap(),
@@ -1020,14 +1222,12 @@ mod tests {
 			BmsRandomStrategy::AlwaysFirstBranch,
 		)
 		.unwrap();
-		let channel = Channel::from_str("01").unwrap();
-
 		assert_eq!(
-			chart.metadata.wav.get(&channel).map(String::as_str),
+			chart.metadata.wav.get(&ObjectValue(1)).map(String::as_str),
 			Some("music-あ.wav")
 		);
 		assert_eq!(
-			chart.metadata.bmp.get(&channel).map(String::as_str),
+			chart.metadata.bmp.get(&ObjectValue(1)).map(String::as_str),
 			Some("image/cover-あ.png")
 		);
 	}
@@ -1041,19 +1241,16 @@ mod tests {
 		)
 		.unwrap();
 
-		let mut wav_ids = chart
-			.used_wav_lookup_ids()
-			.map(|id| id.as_str())
-			.collect::<Vec<_>>();
-		wav_ids.sort();
-		assert_eq!(wav_ids, ["01", "02"]);
-
-		let mut bmp_ids = chart
-			.used_bmp_lookup_ids()
-			.map(|id| id.as_str())
-			.collect::<Vec<_>>();
-		bmp_ids.sort();
-		assert_eq!(bmp_ids, ["03", "04"]);
+		assert!(
+			chart
+				.used_wav_lookup_ids()
+				.eq([ObjectValue(1), ObjectValue(2)])
+		);
+		assert!(
+			chart
+				.used_bmp_lookup_ids()
+				.eq([ObjectValue(3), ObjectValue(4)])
+		);
 	}
 
 	#[test]
