@@ -66,7 +66,7 @@ backbeat_vf_winfsp = { path = "rust/backbeat_vf_winfsp" }
 backbeat_server = { version = "1.0.1", path = "rust/backbeat_server" }
 
 # Other small packages.
-rg_formats = { version = "0.3.0", path = "rust/rg_formats" }
+rg_formats = { version = "0.3.1", path = "rust/rg_formats" }
 media_file_info = "1.0.0"
 
 # async
